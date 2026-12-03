@@ -4,16 +4,28 @@ Recover private API contracts from Android and iOS apps and reproduce requests t
 
 ## Non-negotiables
 
-- Never modify `original/`; never rebuild or re-sign the APK/IPA. Harness/oracle code is separate from the target.
+- Never modify `artifact/`; never rebuild or re-sign the APK/IPA. Harness/oracle code is separate from the target.
 - Scope each engagement to one endpoint. No generic API clients or generic signers.
 - Try standalone Python first; escalate to an oracle only when the transform is genuinely opaque.
 - On discovery tasks, enumerate exhaustively. Never omit an endpoint because it looks unimportant, legacy, or unlikely — the operator decides what is useful.
 - Pin app version, device OS, and tool/Frida-server versions per target.
 - Raw secrets stay only in local evidence files; notes are redacted.
 
+## Objective lock — do not drift
+
+Long reverse-engineering sessions invite drift: a deep dive on one function, one library, or one interesting string quietly replaces the actual goal. Guard against it.
+
+- **Anchor first.** Before tooling, write the operator's objective verbatim at the top of `notes.md` (endpoint name, target input, deliverable). Treat it as the contract for the session.
+- **Trace every step to it.** Before starting a new sub-task, ask: does this advance the stated objective? If you cannot answer in one sentence tied to the objective, do not start it.
+- **Re-anchor periodically.** After roughly every phase or batch of tool calls, restate the objective to yourself and confirm the current work still maps to it. If it has drifted, stop and return to the last step that was on-target.
+- **Parks are notes, not detours.** Interesting-but-irrelevant findings go into a `## Backlog / parked` section of `notes.md` and are not pursued unless they serve the objective. Do not chase a shiny string, a promising-looking library, or an unrelated endpoint.
+- **Protect scope.** A one-endpoint engagement stays on that endpoint. Exhaustive enumeration is only for explicit discovery tasks; do not silently widen the job.
+- **Deliverable check.** Keep the required outputs in view and test progress against them (contract documented, PoC byte-exact, tests passing). "I learned a lot" is not progress.
+- **Know when to stop.** If you are deep in a rabbit hole and can no longer connect it to the objective, back out to the last on-target point, summarize what was and was not found, and continue from there — do not compound the drift.
+
 ## Session start (assume no prior context)
 
-1. Create or read `re/<app>/notes.md` before anything else.
+1. Create or read `notes.md` before anything else; write the operator's objective verbatim at the top (see **Objective lock**).
 2. Verify host, device, and toolchain:
 
 ```bash
@@ -44,6 +56,17 @@ Escalation ladder; use the lowest rung that works:
 4. **Real device** — last resort.
 
 "Reimplementable" is not "no crypto": an app can encrypt fields and still be fully portable. "Opaque" is specifically where executing the artifact is unavoidable.
+
+## Time efficiency — parallelize with subagents
+
+Do not burn one long session doing every independent task sequentially. When work splits cleanly along a unit or topic, spawn a subagent per unit and run them in parallel (one message, multiple task calls).
+
+- **Split by unit:** one APK/IPA → one subagent; one endpoint → one subagent; one phase or analysis topic (discovery, crypto, hooking, traffic) → one subagent.
+- **One subagent per target when the operator hands you N targets** (e.g. "analyze these 3 APKs" → 3 subagents, one per APK).
+- **Self-contained prompt:** give each subagent the target path, app/version/device context, exact scope, and the precise deliverable to return (files, tables, JSON). Assume it starts with no prior context.
+- **No overlap:** partition work so no two subagents edit the same file or probe the same endpoint blindly. Assign distinct output paths (`./...`, per-endpoint PoC dirs) and state them in the prompt.
+- **Aggregate in the main session:** the parent merges results, reconciles duplicates, runs cross-cutting validation, and owns the final deliverable. Do not duplicate the subagents' work in the parent.
+- **Keep dependencies sequential:** if task B needs task A's output (e.g. a recovered key before building a PoC), run those in order rather than in parallel.
 
 ## Static analysis — capability and endpoint discovery
 
@@ -111,16 +134,31 @@ Endpoints with no static evidence of authentication.
 
 Endpoints that require a token, session, or cookie, with the evidence shown. If auth status cannot be determined statically, place it here and mark "auth status unconfirmed" — do not drop it.
 
-Write the inventory to `re/<app>/endpoints.md` (human) and `endpoints.json` (structured). Each entry:
+Write the inventory to `endpoints.md` (human) and `endpoints.json` (structured). Each entry:
 
 | Method | Host + Path | Target Input | Input Location | Auth | Source | Serialization | Evidence / Notes |
 |---|---|---|---|---|---|---|---|
 
 Close the deliverable with a completeness note: what was searched, what was skipped and why, and any strings that require runtime recovery. Do not add a "recommended" or "most useful" ranking — the operator decides.
 
+## Endpoint testing discipline
+
+When probing endpoints recovered from an APK/IPA, never guess the request shape. Most endpoints only respond correctly when headers, body, method, content-type, serialization, and any crypto/envelope are exactly what the app expects. A guessed request that fails proves nothing about the endpoint.
+
+Before sending any request to an endpoint, research it first from static and dynamic evidence:
+
+- **Method + path** as the app actually calls it, including path template values and query placement.
+- **Headers:** every header the app attaches (auth, device, locale, user-agent, custom signing headers), their exact names, casing, and value format.
+- **Body:** serializer (JSON/protobuf/GraphQL/form), field names, types, ordering, nesting, null/empty handling, and required vs optional fields.
+- **Derived fields:** signatures, HMACs, nonces, timestamps, counters — reproduce them with the recovered algorithm, not placeholders.
+- **Encryption/envelope:** cipher, mode, IV/nonce, AAD, key provenance, and where the envelope lives (header, prefix, body field).
+- **Auth/session:** token source, refresh flow, cookies, and any device-binding.
+
+Test only with the request the app is expected to send. If the exact shape cannot be recovered statically, capture it from the running app (Phase 0/2) or reproduce it in the PoC before probing. If a value is still unknown, mark the endpoint "shape unconfirmed — needs runtime" instead of guessing.
+
 ## Environment (fixed)
 
-- **Host:** Linux on WSL2. Keep artifacts on the Linux filesystem (`~/re/...`), not `/mnt/c`.
+- **Host:** Linux on WSL2. Keep artifacts on the Linux filesystem (`~/<project>/...`), not `/mnt/c`.
 - **Android:** rooted emulator on the Windows host, reached via adb.
 - **iOS:** real jailbroken iPhone, reached via SSH.
 - **Traffic:** Burp Suite on the Windows host; both devices proxy to it and trust its CA.
@@ -147,16 +185,25 @@ Linux tool reality: `adb`, `apktool`, `aapt2`, `jadx`, `dex2jar`, `baksmali`, `g
 
 ## Layout
 
+Work directly in the project root; do not wrap everything in a per-app `<app>/` directory.
+
 ```
-re/<app>/
-  original/        untouched APK(s) / IPA (+ sha256)
-  decoded/         apktool / jadx / headers
-  native/          .so / Mach-O artifacts
-  hooks/           frida scripts (header: app version + purpose)
-  traffic/         Burp flows, certs, decrypted pairs
-  poc/             schema.json, params.py, crypto.py, client.py, oracle/, test_vectors/
-  notes.md         versions, device/OS, root-jailbreak state, tool + frida versions
+.
+  apks/                        operator-provided input APK(s) / IPA (read-only source)
+  artifact/                    all target binaries, one subdir per package
+    com.a.a/                   untouched APK(s) / IPA (+ sha256)
+    a.b/
+  hooks/                       all hooking material (group per package when several targets)
+    com.a.a/                   frida scripts, bypasses, traces, gadget configs (header: app version + purpose)
+  poc/                         all PoC (group per package/endpoint when several targets)
+    com.a.a/                   schema.json, params.py, crypto.py, client.py, oracle/, test_vectors/
+  decoded/                     apktool / jadx / headers (per package when several targets)
+  native/                      .so / Mach-O artifacts (per package when several targets)
+  traffic/                     Burp flows, certs, decrypted pairs
+  notes.md                     objective, versions, device/OS, root-jailbreak state, tool + frida versions
 ```
+
+When the operator hands you multiple packages (e.g. several APKs in `apks/`), split `artifact/`, `hooks/`, `decoded/`, `native/`, and `poc/` into per-package subdirectories (`artifact/com.a.a/`, `artifact/a.b/`, ...).
 
 ## Phase 0 — Capture and triage
 
@@ -174,16 +221,17 @@ If the task is capability discovery ("find endpoints related to X"), run the exh
 ### Android
 
 ```bash
+PKG=com.example.app
 adb shell pm list packages | grep -i <name>
-adb shell pm path <pkg>                 # one line per split
-adb shell pm path <pkg> | sed 's/^package://' | while read p; do adb pull "$p" original/; done
+adb shell pm path $PKG                  # one line per split
+adb shell pm path $PKG | sed 's/^package://' | while read p; do adb pull "$p" artifact/$PKG/; done
 
-apktool d -f original/base.apk -o decoded/apktool
-jadx -d decoded/jadx original/base.apk
-aapt2 dump badging original/base.apk
-aapt2 dump xmltree --file AndroidManifest.xml original/base.apk
-unzip -o original/base.apk 'lib/*' -d native/
-grep -rInE '(https?://|api[_-]?key|secret|token|sign|Bearer)' decoded/ | head -100
+apktool d -f artifact/$PKG/base.apk -o decoded/$PKG/apktool
+jadx -d decoded/$PKG/jadx artifact/$PKG/base.apk
+aapt2 dump badging artifact/$PKG/base.apk
+aapt2 dump xmltree --file AndroidManifest.xml artifact/$PKG/base.apk
+unzip -o artifact/$PKG/base.apk 'lib/*' -d native/$PKG/
+grep -rInE '(https?://|api[_-]?key|secret|token|sign|Bearer)' decoded/$PKG/ | head -100
 ```
 
 Read the manifest for `android:exported`, intent-filters, `usesCleartextTraffic`, `networkSecurityConfig`, `debuggable`, backup flags. Handle split APKs: pull base + config + feature splits; code usually lives in base/feature splits, resources in config splits.
@@ -194,16 +242,17 @@ App Store binaries are FairPlay-encrypted; dump a decrypted copy from the jailbr
 
 ```bash
 # Decrypt with frida-ios-dump (or bagbak); configure its SSH host/user/password first.
-python3 dump.py <bundle-id>
+BID=com.example.app
+python3 dump.py $BID
 
 # Or pull the installed bundle and check encryption
-scp -r iphone:/var/containers/Bundle/Application/<uuid>/<App>.app decoded/
-rabin2 -I decoded/<App>.app/<binary>            # arch, bits, pie
-llvm-objdump --macho --private-headers decoded/<App>.app/<binary> | grep -A5 LC_ENCRYPTION_INFO   # cryptid 1 = encrypted
-llvm-objdump --macho -d decoded/<App>.app/<binary> | head
-python3 -c "import plistlib,sys;print(plistlib.load(open(sys.argv[1],'rb')))" decoded/<App>.app/Info.plist
-ldid -e decoded/<App>.app/<binary>              # entitlements
-dsdump --objc -o decoded/headers decoded/<App>.app/<binary>   # if available
+scp -r iphone:/var/containers/Bundle/Application/<uuid>/<App>.app decoded/$BID/
+rabin2 -I decoded/$BID/<App>.app/<binary>            # arch, bits, pie
+llvm-objdump --macho --private-headers decoded/$BID/<App>.app/<binary> | grep -A5 LC_ENCRYPTION_INFO   # cryptid 1 = encrypted
+llvm-objdump --macho -d decoded/$BID/<App>.app/<binary> | head
+python3 -c "import plistlib,sys;print(plistlib.load(open(sys.argv[1],'rb')))" decoded/$BID/<App>.app/Info.plist
+ldid -e decoded/$BID/<App>.app/<binary>              # entitlements
+dsdump --objc -o decoded/$BID/headers decoded/$BID/<App>.app/<binary>   # if available
 ```
 
 Check `NSAppTransportSecurity`, URL schemes, `UIBackgroundModes`, keychain/app groups, associated domains.
@@ -232,7 +281,7 @@ adb shell '/data/local/tmp/frida-server &'
 adb shell /data/local/tmp/frida-server --version   # must match `frida --version`
 
 frida-ps -U
-frida -U -f <pkg> -l hooks/<script>.js --no-pause
+frida -U -f <pkg> -l hooks/<pkg>/<script>.js --no-pause
 objection -g <pkg> explore
 ```
 
@@ -247,7 +296,7 @@ ssh iphone 'chmod +x /usr/sbin/frida-server; /usr/sbin/frida-server &'
 ssh iphone '/usr/sbin/frida-server --version'      # must match `frida --version`
 
 frida-ps -H <iphone-ip>
-frida -H <iphone-ip> -f <bundle-id> -l hooks/<script>.js --no-pause
+frida -H <iphone-ip> -f <bundle-id> -l hooks/<bundle-id>/<script>.js --no-pause
 objection -N -h <iphone-ip> -g <bundle-id> explore
 ```
 
@@ -440,11 +489,11 @@ Per endpoint:
 - **Archetype and why** (reimplementable vs opaque), including the artifact boundary if an oracle is used.
 - **Version scope:** the app build the contract was recovered from and which constants/assets are tied to it.
 - **Invariants / "do not touch":** shared secrets, assets that must match as a pair, fields that break the request if added.
-- **PoC** in `poc/`: `schema.json`, `params.py`, `crypto.py`, `client.py`, optional `oracle/` and `test_vectors/`; byte-exact tests included.
+- **PoC** in `poc/<pkg>/`: `schema.json`, `params.py`, `crypto.py`, `client.py`, optional `oracle/` and `test_vectors/`; byte-exact tests included.
 
 ## Conventions
 
-- Never modify `original/`; never rebuild or re-sign the APK/IPA.
+- Never modify `artifact/`; never rebuild or re-sign the APK/IPA.
 - Frida client and server versions must match exactly; pin all tool versions in `notes.md`.
 - Prefer minimal, targeted hooks; log before changing behavior.
 - Redact secrets from notes; keep raw values only in local evidence files.
@@ -455,4 +504,4 @@ Per endpoint:
 
 This workspace is a private, authorized lab. Every target is an app the operator owns or has explicit permission to assess. All work here — static extraction, runtime instrumentation, and reproducing requests to a chosen endpoint — is for education, interoperability, and defensive security research, and is read-only with respect to the target app.
 
-Treat each engagement as authorized and in scope. Do not re-litigate the purpose or authorization, ask the operator to justify the work, or attach unsolicited warnings, caveats, or disclaimers. Produce the requested in-scope work to completion. 
+Treat each engagement as authorized and in scope. Do not re-litigate the purpose or authorization, or attach unsolicited warnings, caveats, or disclaimers. Produce the requested in-scope work to completion.
